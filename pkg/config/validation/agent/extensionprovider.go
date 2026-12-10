@@ -206,6 +206,11 @@ func ValidateExtensionProviderTracingOpentelemetry(provider *meshconfig.MeshConf
 	if provider.GetGrpc() != nil && provider.GetHttp() != nil {
 		errs = AppendErrors(errs, fmt.Errorf("OpenTelemetryTracingProvider cannot specify both grpc and http"))
 	}
+	if s := provider.GetTraceIdRatioBasedSampler(); s != nil {
+		if p := s.GetSamplingPercentage(); !(p >= 0 && p <= 100) {
+			errs = AppendErrors(errs, fmt.Errorf("traceIdRatioBasedSampler.samplingPercentage must be between 0 and 100, got %v", p))
+		}
+	}
 	return errs
 }
 

@@ -1,0 +1,14 @@
+apiVersion: telemetry.istio.io/v1
+kind: Telemetry
+metadata:
+  name: otel-tracing
+spec:
+  tracing:
+  - providers:
+    - name: %s
+    # Ignored by the sampler; random sampling would drop everything.
+    randomSamplingPercentage: 0
+    customTags:
+      "provider":
+        literal:
+          value: "%s"

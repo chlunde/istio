@@ -15,6 +15,7 @@
 package agent
 
 import (
+	"math"
 	"testing"
 
 	meshconfig "istio.io/api/mesh/v1alpha1"
@@ -466,6 +467,45 @@ func TestValidateExtensionProviderTracingOpentelemetry(t *testing.T) {
 		provider *meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider
 		valid    bool
 	}{
+		{
+			name: "trace id ratio sampler",
+			provider: &meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider{
+				Service: "collector.namespace.svc",
+				Port:    4317,
+				Sampling: &meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider_TraceIdRatioBasedSampler_{
+					TraceIdRatioBasedSampler: &meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider_TraceIdRatioBasedSampler{
+						SamplingPercentage: 3,
+					},
+				},
+			},
+			valid: true,
+		},
+		{
+			name: "trace id ratio sampler above 100",
+			provider: &meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider{
+				Service: "collector.namespace.svc",
+				Port:    4317,
+				Sampling: &meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider_TraceIdRatioBasedSampler_{
+					TraceIdRatioBasedSampler: &meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider_TraceIdRatioBasedSampler{
+						SamplingPercentage: 100.5,
+					},
+				},
+			},
+			valid: false,
+		},
+		{
+			name: "trace id ratio sampler NaN",
+			provider: &meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider{
+				Service: "collector.namespace.svc",
+				Port:    4317,
+				Sampling: &meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider_TraceIdRatioBasedSampler_{
+					TraceIdRatioBasedSampler: &meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider_TraceIdRatioBasedSampler{
+						SamplingPercentage: math.NaN(),
+					},
+				},
+			},
+			valid: false,
+		},
 		{
 			name: "normal",
 			provider: &meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider{

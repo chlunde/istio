@@ -16,6 +16,7 @@ package core
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"sort"
 	"strings"
@@ -428,6 +429,19 @@ func otelConfig(serviceName string, otelProvider *meshconfig.MeshConfig_Extensio
 				return nil, false, err
 			}
 			oc.Sampler = dts
+		case *meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider_TraceIdRatioBasedSampler_:
+			// Older proxies lack these samplers and would reject the listener: keep random sampling.
+			if !proxy.VersionGreaterOrEqual(&model.IstioVersion{Major: 1, Minor: 33}) {
+				log.Debugf("Proxy %s (version %v) does not support traceIdRatioBasedSampler: requires Istio 1.33+",
+					proxy.ID, proxy.IstioVersion)
+				pb, err := anypb.New(oc)
+				return pb, false, err
+			}
+			ts, err := configureTraceIDRatioBasedSampler(sampler.TraceIdRatioBasedSampler)
+			if err != nil {
+				return nil, false, err
+			}
+			oc.Sampler = ts
 		}
 
 		// If any sampler is configured for the OpenTelemetryTracingProvider
@@ -451,6 +465,50 @@ func skywalkingConfig(clusterName, hostname string) (*anypb.Any, error) {
 	}
 
 	return protoconv.MessageToAnyWithError(s)
+}
+
+const (
+	otelTraceIDRatioBasedSamplerName = "envoy.tracers.opentelemetry.samplers.trace_id_ratio_based"
+	otelParentBasedSamplerName       = "envoy.tracers.opentelemetry.samplers.parent_based"
+)
+
+// configureTraceIDRatioBasedSampler builds the OpenTelemetry TraceIdRatioBased sampler, wrapped in a
+// ParentBased sampler unless parentBased is explicitly false. That is ParentBased(root=TraceIdRatioBased(p))
+// from the OpenTelemetry SDK specification.
+func configureTraceIDRatioBasedSampler(
+	sampler *meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider_TraceIdRatioBasedSampler,
+) (*core.TypedExtensionConfig, error) {
+	pct := sampler.GetSamplingPercentage()
+	if !(pct >= 0 && pct <= 100) { // also rejects NaN
+		return nil, fmt.Errorf("traceIdRatioBasedSampler.samplingPercentage must be between 0 and 100, got %v", pct)
+	}
+	ratio, err := protoconv.MessageToAnyWithError(&otelsamplers.TraceIdRatioBasedSamplerConfig{
+		SamplingPercentage: &xdstype.FractionalPercent{
+			// MILLION gives a precision of 0.0001%.
+			Numerator:   uint32(math.Round(pct * 10000)),
+			Denominator: xdstype.FractionalPercent_MILLION,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	ratioSampler := &core.TypedExtensionConfig{
+		Name:        otelTraceIDRatioBasedSamplerName,
+		TypedConfig: ratio,
+	}
+	if sampler.GetParentBased() != nil && !sampler.GetParentBased().GetValue() {
+		return ratioSampler, nil
+	}
+	parent, err := protoconv.MessageToAnyWithError(&otelsamplers.ParentBasedSamplerConfig{
+		WrappedSampler: ratioSampler,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &core.TypedExtensionConfig{
+		Name:        otelParentBasedSamplerName,
+		TypedConfig: parent,
+	}, nil
 }
 
 func configureDynatraceSampler(hostname, cluster string,
