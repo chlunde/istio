@@ -1,0 +1,12 @@
+apiVersion: release-notes/v2
+kind: feature
+area: telemetry
+issue:
+  - 63230
+releaseNotes:
+  - |
+    **Added** `traceIdRatioBasedSampler` to the OpenTelemetry tracing provider. It applies the usual sampling percentage
+    (Telemetry `randomSamplingPercentage`) by trace ID instead of at random. By default it is parent-based: the first
+    proxy samples new traces, and later proxies follow the sampled flag in `traceparent`. Applications must forward
+    `traceparent`; `x-request-id` alone no longer keeps the sampling decision. Requires 1.33+ proxies; older proxies
+    keep random sampling at the same percentage.

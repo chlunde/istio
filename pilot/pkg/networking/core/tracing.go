@@ -16,6 +16,7 @@ package core
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"sort"
 	"strings"
@@ -103,9 +104,19 @@ func configureTracingFromTelemetry(
 		return nil
 	}
 
+	// telemetry.RandomSamplingPercentage > defaultConfig.tracing.sampling > PILOT_TRACE_SAMPLING
+	var sampling float64
+	if spec.RandomSamplingPercentage != nil {
+		sampling = *spec.RandomSamplingPercentage
+	} else {
+		// gracefully fallback to MeshConfig configuration. It will act as an implicit
+		// parent configuration during transition period.
+		sampling = proxyConfigSamplingValue(proxyCfg)
+	}
+
 	var useCustomSampler bool
 	if spec.Provider != nil {
-		hcmTracing, hasCustomSampler, err := configureFromProviderConfig(push, proxy, spec.Provider, svc)
+		hcmTracing, hasCustomSampler, err := configureFromProviderConfig(push, proxy, spec.Provider, svc, sampling)
 		if err != nil {
 			log.Warnf("Not able to configure requested tracing provider %q: %v", spec.Provider.Name, err)
 			return nil
@@ -120,18 +131,10 @@ func configureTracingFromTelemetry(
 		// something like: configureFromProxyConfig(tracingCfg, opts.proxy.Metadata.ProxyConfig.Tracing)
 	}
 
-	// provider.sampler > telemetry.RandomSamplingPercentage > defaultConfig.tracing.sampling > PILOT_TRACE_SAMPLING
-	var sampling float64
 	if useCustomSampler {
 		// If the TracingProvider has a custom sampler (OTel Sampler)
 		// the sampling percentage is set to 100% so all spans arrive at the sampler for its decision.
 		sampling = 100
-	} else if spec.RandomSamplingPercentage != nil {
-		sampling = *spec.RandomSamplingPercentage
-	} else {
-		// gracefully fallback to MeshConfig configuration. It will act as an implicit
-		// parent configuration during transition period.
-		sampling = proxyConfigSamplingValue(proxyCfg)
 	}
 
 	configureSampling(h.Tracing, sampling)
@@ -162,7 +165,7 @@ func configureTracingFromTelemetry(
 const configureFromProviderConfigHandled = 15
 
 func configureFromProviderConfig(pushCtx *model.PushContext, proxy *model.Proxy,
-	providerCfg *meshconfig.MeshConfig_ExtensionProvider, svc *model.Service,
+	providerCfg *meshconfig.MeshConfig_ExtensionProvider, svc *model.Service, sampling float64,
 ) (*hcm.HttpConnectionManager_Tracing, bool, error) {
 	startChildSpan := proxy.Type == model.Router
 	useCustomSampler := false
@@ -221,7 +224,7 @@ func configureFromProviderConfig(pushCtx *model.PushContext, proxy *model.Proxy,
 		maxTagLength = provider.Opentelemetry.GetMaxTagLength()
 		providerName = envoyOpenTelemetry
 		providerConfig = func() (*anypb.Any, error) {
-			tracingCfg, hasCustomSampler, err := otelConfig(serviceCluster, provider.Opentelemetry, pushCtx, proxy)
+			tracingCfg, hasCustomSampler, err := otelConfig(serviceCluster, provider.Opentelemetry, pushCtx, proxy, sampling)
 			useCustomSampler = hasCustomSampler
 			return tracingCfg, err
 		}
@@ -336,7 +339,7 @@ func datadogConfig(serviceName, hostname, cluster string) (*anypb.Any, error) {
 }
 
 func otelConfig(serviceName string, otelProvider *meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider,
-	pushCtx *model.PushContext, proxy *model.Proxy,
+	pushCtx *model.PushContext, proxy *model.Proxy, sampling float64,
 ) (*anypb.Any, bool, error) {
 	hostname, cluster, err := clusterLookupFn(pushCtx, otelProvider.GetService(), int(otelProvider.GetPort()))
 	if err != nil {
@@ -428,6 +431,19 @@ func otelConfig(serviceName string, otelProvider *meshconfig.MeshConfig_Extensio
 				return nil, false, err
 			}
 			oc.Sampler = dts
+		case *meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider_TraceIdRatioBasedSampler_:
+			// Older proxies lack these samplers and would reject the listener: keep random sampling.
+			if !proxy.VersionGreaterOrEqual(&model.IstioVersion{Major: 1, Minor: 33}) {
+				log.Debugf("Proxy %s (version %v) does not support traceIdRatioBasedSampler: requires Istio 1.33+",
+					proxy.ID, proxy.IstioVersion)
+				pb, err := anypb.New(oc)
+				return pb, false, err
+			}
+			ts, err := configureTraceIDRatioBasedSampler(sampler.TraceIdRatioBasedSampler, sampling)
+			if err != nil {
+				return nil, false, err
+			}
+			oc.Sampler = ts
 		}
 
 		// If any sampler is configured for the OpenTelemetryTracingProvider
@@ -451,6 +467,49 @@ func skywalkingConfig(clusterName, hostname string) (*anypb.Any, error) {
 	}
 
 	return protoconv.MessageToAnyWithError(s)
+}
+
+const (
+	otelTraceIDRatioBasedSamplerName = "envoy.tracers.opentelemetry.samplers.trace_id_ratio_based"
+	otelParentBasedSamplerName       = "envoy.tracers.opentelemetry.samplers.parent_based"
+)
+
+// configureTraceIDRatioBasedSampler builds the OpenTelemetry TraceIdRatioBased sampler, wrapped in a
+// ParentBased sampler unless parentBased is explicitly false. That is ParentBased(root=TraceIdRatioBased(p))
+// from the OpenTelemetry SDK specification.
+func configureTraceIDRatioBasedSampler(
+	sampler *meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider_TraceIdRatioBasedSampler, pct float64,
+) (*core.TypedExtensionConfig, error) {
+	if !(pct >= 0 && pct <= 100) { // also rejects NaN
+		return nil, fmt.Errorf("sampling percentage must be between 0 and 100, got %v", pct)
+	}
+	ratio, err := protoconv.MessageToAnyWithError(&otelsamplers.TraceIdRatioBasedSamplerConfig{
+		SamplingPercentage: &xdstype.FractionalPercent{
+			// MILLION gives a precision of 0.0001%.
+			Numerator:   uint32(math.Round(pct * 10000)),
+			Denominator: xdstype.FractionalPercent_MILLION,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	ratioSampler := &core.TypedExtensionConfig{
+		Name:        otelTraceIDRatioBasedSamplerName,
+		TypedConfig: ratio,
+	}
+	if sampler.GetParentBased() != nil && !sampler.GetParentBased().GetValue() {
+		return ratioSampler, nil
+	}
+	parent, err := protoconv.MessageToAnyWithError(&otelsamplers.ParentBasedSamplerConfig{
+		WrappedSampler: ratioSampler,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &core.TypedExtensionConfig{
+		Name:        otelParentBasedSamplerName,
+		TypedConfig: parent,
+	}, nil
 }
 
 func configureDynatraceSampler(hostname, cluster string,

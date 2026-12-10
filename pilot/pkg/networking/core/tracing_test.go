@@ -2630,3 +2630,138 @@ func TestConfigureCustomTagsForWaypoint(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigureTraceIDRatioBasedSampler(t *testing.T) {
+	clusterName := "testcluster"
+	authority := "testhost"
+	clusterLookupFn = func(push *model.PushContext, service string, port int) (hostname string, cluster string, err error) {
+		return authority, clusterName, nil
+	}
+	defer func() {
+		clusterLookupFn = model.LookupCluster
+	}()
+
+	ratio := func(numerator uint32) *core.TypedExtensionConfig {
+		return &core.TypedExtensionConfig{
+			Name: "envoy.tracers.opentelemetry.samplers.trace_id_ratio_based",
+			TypedConfig: protoconv.MessageToAny(&otelsamplers.TraceIdRatioBasedSamplerConfig{
+				SamplingPercentage: &xdstype.FractionalPercent{
+					Numerator:   numerator,
+					Denominator: xdstype.FractionalPercent_MILLION,
+				},
+			}),
+		}
+	}
+	parentBased := func(wrapped *core.TypedExtensionConfig) *core.TypedExtensionConfig {
+		return &core.TypedExtensionConfig{
+			Name:        "envoy.tracers.opentelemetry.samplers.parent_based",
+			TypedConfig: protoconv.MessageToAny(&otelsamplers.ParentBasedSamplerConfig{WrappedSampler: wrapped}),
+		}
+	}
+
+	testcases := []struct {
+		name        string
+		percentage  float64
+		parentBased *wrapperspb.BoolValue
+		proxyMinor  int  // default 33
+		proxyConfig bool // percentage from defaultConfig.tracing.sampling, not Telemetry
+		want        *core.TypedExtensionConfig
+		wantErr     bool
+	}{
+		{
+			name:       "parent based by default",
+			percentage: 3,
+			want:       parentBased(ratio(30000)),
+		},
+		{
+			name:        "ratio only",
+			percentage:  3,
+			parentBased: wrapperspb.Bool(false),
+			want:        ratio(30000),
+		},
+		{
+			name:       "fractional percentage",
+			percentage: 0.0125,
+			want:       parentBased(ratio(125)),
+		},
+		{
+			name:        "percentage from proxy config",
+			percentage:  7,
+			proxyConfig: true,
+			want:        parentBased(ratio(70000)),
+		},
+		{
+			name:       "hundred",
+			percentage: 100,
+			want:       parentBased(ratio(1000000)),
+		},
+		{
+			name:       "out of range",
+			percentage: 150,
+			wantErr:    true,
+		},
+		{
+			// Older proxies lack the samplers and would reject the listener: keep random sampling.
+			name:       "proxy older than 1.33",
+			percentage: 3,
+			proxyMinor: 32,
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			sampling := &meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider_TraceIdRatioBasedSampler_{
+				TraceIdRatioBasedSampler: &meshconfig.MeshConfig_ExtensionProvider_OpenTelemetryTracingProvider_TraceIdRatioBasedSampler{
+					ParentBased: tc.parentBased,
+				},
+			}
+			httpProvider := fakeOpenTelemetryHTTP()
+			httpProvider.GetOpentelemetry().Sampling = sampling
+
+			// RandomSamplingPercentage moves into the sampler; random sampling becomes 100%,
+			// so that every request reaches the sampler.
+			inSpec := &model.TracingConfig{
+				ClientSpec: tracingSpec(httpProvider, tc.percentage, false, true, true),
+				ServerSpec: tracingSpec(httpProvider, tc.percentage, false, true, true),
+			}
+			opts := fakeOptsOnlyOpenTelemetryHTTPTelemetryAPI()
+			if tc.proxyConfig {
+				inSpec.ClientSpec.RandomSamplingPercentage = nil
+				inSpec.ServerSpec.RandomSamplingPercentage = nil
+				opts.proxy.Metadata.ProxyConfig = &model.NodeMetaProxyConfig{Tracing: &meshconfig.Tracing{Sampling: tc.percentage}}
+			}
+			opts.proxy.IstioVersion = &model.IstioVersion{Major: 1, Minor: 33}
+			if tc.proxyMinor != 0 {
+				opts.proxy.IstioVersion.Minor = tc.proxyMinor
+			}
+
+			h := &hcm.HttpConnectionManager{}
+			configureTracingFromTelemetry(inSpec, opts.push, opts.proxy, h, 0, nil)
+
+			if tc.wantErr {
+				if h.Tracing != nil {
+					t.Fatalf("expected no tracing config for an invalid sampler, got %v", h.Tracing)
+				}
+				return
+			}
+
+			otelCfg := &tracingcfg.OpenTelemetryConfig{}
+			if err := fakeOpenTelemetryHTTPProvider(clusterName, authority).GetTypedConfig().UnmarshalTo(otelCfg); err != nil {
+				t.Fatal(err)
+			}
+			otelCfg.Sampler = tc.want
+			provider := &tracingcfg.Tracing_Http{
+				Name:       envoyOpenTelemetry,
+				ConfigType: &tracingcfg.Tracing_Http_TypedConfig{TypedConfig: protoconv.MessageToAny(otelCfg)},
+			}
+			pct := 100.0
+			if tc.want == nil {
+				pct = tc.percentage
+			}
+			want := fakeTracingConfig(provider, pct, 256, append(defaultTracingTags(), fakeEnvTag, fakeFormatterTag))
+			if diff := cmp.Diff(want, h.Tracing, protocmp.Transform()); diff != "" {
+				t.Fatalf("configureTracing returned unexpected diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

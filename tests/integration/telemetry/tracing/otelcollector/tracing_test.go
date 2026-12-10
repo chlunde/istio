@@ -57,6 +57,9 @@ var (
 	//go:embed testdata/otel-tracing-with-auth.yaml
 	otelTracingWithAuth string
 
+	//go:embed testdata/otel-tracing-ratio.yaml
+	otelTracingRatioCfg string
+
 	//go:embed testdata/echo-gateway.yaml
 	echoGateway string
 
@@ -144,6 +147,66 @@ func TestProxyTracingOpenTelemetryProvider(t *testing.T) {
 					})
 			}
 		})
+}
+
+// TestProxyTracingTraceIDRatioSampler sends requests whose traceparent flag
+// disagrees with the percentage. Random sampling drops both: it samples nothing
+// at 0%, and at 100% it follows an unsampled parent.
+func TestProxyTracingTraceIDRatioSampler(t *testing.T) {
+	testcases := []struct {
+		name     string
+		provider string
+		percent  int
+		parent   string // client span's parent in traceparent
+		flags    string
+	}{
+		// ParentBased keeps a sampled parent even at 0%.
+		{name: "parent based", provider: "test-otel-ratio", percent: 0, parent: "00f067aa0ba902b7", flags: "01"},
+		// TraceIdRatioBased alone samples at 100% whatever the parent says.
+		{name: "ratio only", provider: "test-otel-ratio-noparent", percent: 100, parent: "00f067aa0ba902b8", flags: "00"},
+	}
+
+	framework.NewTest(t).Run(func(ctx framework.TestContext) {
+		appNsInst := tracing.GetAppNamespace()
+		for _, tc := range testcases {
+			ctx.NewSubTest(tc.name).Run(func(ctx framework.TestContext) {
+				cfg := fmt.Sprintf(otelTracingRatioCfg, tc.provider, tc.percent, tc.provider)
+				ctx.ConfigIstio().YAML(appNsInst.Name(), cfg).ApplyOrFail(ctx)
+				headers := map[string][]string{
+					"traceparent": {"00-4bf92f3577b34da6a3ce929d0e0e4736-" + tc.parent + "-" + tc.flags},
+				}
+
+				// TODO fix tracing tests in multi-network https://github.com/istio/istio/issues/28890
+				for _, cluster := range ctx.Clusters().ByNetwork()[ctx.Clusters().Default().NetworkName()] {
+					ctx.NewSubTest(cluster.StableName()).Run(func(ctx framework.TestContext) {
+						retry.UntilSuccessOrFail(ctx, func() error {
+							if err := tracing.SendTraffic(ctx, headers, cluster); err != nil {
+								return fmt.Errorf("cannot send traffic from cluster %s: %v", cluster.Name(), err)
+							}
+							hostDomain := ""
+							if ctx.Settings().OpenShift {
+								ingressAddr, _ := tracing.GetIngressInstance().HTTPAddresses()
+								hostDomain = ingressAddr[0]
+							}
+							traces, err := tracing.GetZipkinInstance().QueryTraces(300, "", "provider="+tc.provider, hostDomain)
+							if err != nil {
+								return fmt.Errorf("cannot get traces from zipkin: %v", err)
+							}
+							want := tracing.WantOtelTraceRoot(appNsInst.Name(), cluster.Name())
+							for _, trace := range traces {
+								for _, s := range trace.Spans {
+									if s.ParentSpanID == tc.parent && tracing.CompareTrace(ctx, s, want) {
+										return nil
+									}
+								}
+							}
+							return fmt.Errorf("no trace with parent span %s", tc.parent)
+						}, retry.Delay(3*time.Second), retry.Timeout(150*time.Second))
+					})
+				}
+			})
+		}
+	})
 }
 
 func TestGatewayTracing(t *testing.T) {
@@ -287,6 +350,17 @@ meshConfig:
         initialMetadata:
         - name: "Authorization"
           envName: "OTEL_GRPC_AUTHORIZATION"
+  - name: test-otel-ratio
+    opentelemetry:
+      service: opentelemetry-collector.istio-system.svc.cluster.local
+      port: 4317
+      traceIdRatioBasedSampler: {}
+  - name: test-otel-ratio-noparent
+    opentelemetry:
+      service: opentelemetry-collector.istio-system.svc.cluster.local
+      port: 4317
+      traceIdRatioBasedSampler:
+        parentBased: false
 `
 }
 
